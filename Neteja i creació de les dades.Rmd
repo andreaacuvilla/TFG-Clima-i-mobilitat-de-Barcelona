@@ -1,0 +1,618 @@
+---
+title: "Neteja i creació de les dades"
+author: "Andrea Lia Acuña Villagaray (1639232)"
+date: "2026-02-20"
+output:
+  word_document: default
+  html_document: default
+  pdf_document: default
+---
+```{r setup, include=FALSE, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Instal·lació i càrrega de llibreries
+```{r}
+library(spanishoddata); library(tidyverse); library(lubridate); library(zoo); library(dplyr); library(writexl)
+```
+
+Carregar dades i filtratge de control de qualitat -- MERGE
+```{r}
+merge <- read.csv("merge.csv")
+
+df_bcn <- merge %>%
+  filter(PROV == "Barcelona") %>%
+  mutate(FECHA = as.Date(FECHA)) %>%
+  filter(year(FECHA) %in% 2022:2024 & month(FECHA) %in% c(6, 7, 8)) %>%
+  arrange(FECHA) %>%
+  # Selecció i neteja de columnes de treball eliminant redundàncies buides
+  select(PROV, FECHA, TMID, TMIN, TMAX, everything()) %>%
+  select(-contains("metro_area"), -contains("census_fips_code"), -contains("country_region"))
+```
+
+
+Algorisme de detecció d'onades de calor (>= 3 dies consecutius > 34ºC)
+```{r}
+df_bcn <- df_bcn %>%
+  mutate(supera_34 = ifelse(TMAX >= 34.0, 1, 0)) %>%
+  group_by(year(FECHA)) %>%
+  arrange(FECHA) %>%
+  mutate(
+    suma_enrere = rollsum(supera_34, k = 3, fill = 0, align = "right"),
+    suma_endavant = rollsum(supera_34, k = 3, fill = 0, align = "left"),
+    suma_centrada = rollsum(supera_34, k = 3, fill = 0, align = "center"),
+    
+    onada_calor = ifelse(suma_enrere == 3 | suma_endavant == 3 | suma_centrada == 3, TRUE, FALSE)
+  ) %>%
+  ungroup() %>%
+  select(-supera_34, -suma_enrere, -suma_endavant, -suma_centrada, -`year(FECHA)`)
+```
+
+Casos d'onades de calor
+```{r}
+onades <- df_bcn %>% filter(onada_calor == TRUE)
+```
+
+
+Contrucció del Dataset "Cas-Control"
+```{r}
+llista <- list()
+
+for(i in 1:nrow(onades)){
+  fila_cas <- onades[i, ]
+  mes_c <- month(fila_cas$FECHA)
+  dia_c <- day(fila_cas$FECHA)
+  any_c <- year(fila_cas$FECHA)
+  
+  anys_alternatius <- c(2022, 2023, 2024)[c(2022, 2023, 2024) != any_c]
+  
+  for(ac in anys_alternatius){
+    control_candidat <- df_bcn %>%
+      filter(year(FECHA) == ac & month(FECHA) == mes_c & day(FECHA) == dia_c)
+    
+    if(nrow(control_candidat) == 1){
+      if (control_candidat$onada_calor[1] == FALSE){
+        
+        parella <- data.frame(
+          DATA_CAS      = fila_cas$FECHA, 
+          ANY_CAS       = any_c, 
+          TMAX_CAS      = fila_cas$TMAX,
+          DATA_CONTROL  = control_candidat$FECHA, 
+          ANY_CONTROL   = ac, 
+          TMAX_CONTROL  = control_candidat$TMAX
+        )
+        llista[[length(llista) + 1]] <- parella
+      }
+    }
+  }
+}
+```
+
+```{r}
+llista_comparacio <- bind_rows(llista) %>%
+  mutate(DATA_CAS = as.Date(DATA_CAS)) %>%
+  group_by(DATA_CAS) %>%
+  filter(n() == 2) %>%
+  ungroup() %>%
+  arrange(DATA_CAS, ANY_CONTROL)
+```
+
+```{r}
+llista_comparacio <- llista_comparacio %>%
+  arrange(DATA_CAS) %>%
+  mutate(
+    diferencia_dies = as.numeric(DATA_CAS - lag(DATA_CAS, default = DATA_CAS[1])),
+    nova_onada = ifelse(diferencia_dies > 1, 1, 0),
+    ID_ONADA = paste0("Onada_", cumsum(nova_onada) + 1)
+  ) %>%
+  select(-diferencia_dies, -nova_onada)
+
+
+df_per_onades <- split(llista_comparacio, llista_comparacio$ID_ONADA)
+
+
+cat("--- RECOMPTE DE DIES PER CADA EPISODI D'ONADA DE CALOR ---\n")
+print(table(llista_comparacio$ID_ONADA))
+
+onada1 <- df_per_onades[["Onada_1"]]
+```
+
+Vector únic de dates que utilitzarem a l'estudi
+```{r}
+dates_estudi <- unique(c(llista_comparacio$DATA_CAS, llista_comparacio$DATA_CONTROL))
+dates_estudi <- as.Date(dates_estudi)
+
+cat("Nombre total de dies del Ministeri a processar en memòria:", length(dates_estudi), "\n")
+```
+
+Tractament de dades de spanishoodata
+```{r}
+tryCatch({
+  variables_disponibles <- spod_available_data()
+  print(variables_disponibles)
+})
+
+tryCatch({
+  llibre_codis <- spod_codebook()
+  print(head(llibre_codis, 20))
+})
+```
+
+Exemple per veure les variables
+```{r, eval=FALSE}
+codebook_v2 <- spod_codebook(ver = 2)
+dates_test <- c(start = "2022-06-01", end = "2022-06-02")
+mostra_od <- spod_get(type = "od", zones = "dist", dates = dates_test)
+mostra_od %>% 
+  glimpse()
+
+
+mostra_od <- mostra_od %>% collect()
+saveRDS(mostra_od, "mostra_od.rds")
+```
+
+
+```{r}
+taula_variables_v2 <- data.frame(
+  Variable = c("date", "hour", "id_origin", "id_destination", "distance", 
+                 "activity_origin", "activity_destination", "study_possible_origin", 
+                 "study_possible_destination", "residence_province_ine_code", 
+                 "residence_province_name", "income", "age", "sex", "n_trips", 
+                 "trips_total_length_km", "year", "month", "day", "time_slot"),
+  Nom_Ministeri = c("Data", "Hora", "Codi d'Origen", "Codi de Destí", "Distància", 
+                                "Activitat en Origen", "Activitat en Destí", "Origen d'Estudis Possible", 
+                                "Destí d'Estudis Possible", "Codi INE de Residència", 
+                                "Nom de la Província", "Renda", "Edat", "Sexe", "Nombre de Viatges", 
+                                "Quilòmetres Totals", "Any", "Mes", "Dia", "Franja Horària de Control"),
+  Tipus_dada= c("Date", "integer", "factor", "factor", "factor", 
+                   "factor", "factor", "logical", "logical", "factor", 
+                   "factor", "factor", "factor", "factor", "numeric", 
+                   "numeric", "integer", "integer", "integer", "integer")
+)
+
+write_xlsx(taula_variables_v2, "Taula variables.xlsx")
+```
+
+
+Dades de la primera onada
+```{r, eval=FALSE}
+dates_cas     <- seq(as.Date("2022-06-11"), as.Date("2022-06-19"), by = "day")
+dates_control1 <- seq(as.Date("2023-06-11"), as.Date("2023-06-19"), by = "day")
+dates_control2 <- seq(as.Date("2024-06-11"), as.Date("2024-06-19"), by = "day")
+
+taula_dates <- bind_rows(
+  data.frame(FECHA_PROCESAR = dates_cas,      TIPUS = "Onada 1 (Cas)"),
+  data.frame(FECHA_PROCESAR = dates_control1, TIPUS = "Control 1 (2023)"),
+  data.frame(FECHA_PROCESAR = dates_control2, TIPUS = "Control 2 (2024)")
+)
+
+carpeta_dades <- "Dades Ministeri V2"
+dir.create(carpeta_dades, showWarnings = FALSE)
+spod_set_data_dir(carpeta_dades)
+
+llista_o1 <- list()
+
+
+for(i in 1:nrow(taula_dates)) {
+  
+  data_actual <- taula_dates$FECHA_PROCESAR[i]
+  tipus_actual <- taula_dates$TIPUS[i]
+  data_text   <- as.character(data_actual)
+  
+  cat("Sol·licitant [", tipus_actual, "] dia: ", data_text, " ... ", sep = "")
+  
+  tryCatch({
+    matriu_dia <- spod_get(type = "od", zones = "dist", dates = data_text)
+    
+    mobilitat_bcn_dia <- matriu_dia %>% 
+      filter(substr(id_origin, 1, 5) == "08019" | substr(id_destination, 1, 5) == "08019")
+    
+    resum_diari <- mobilitat_bcn_dia %>%
+      summarise(
+        FECHA = data_actual,
+        TIPUS = tipus_actual,
+        
+        Viatges_Totals = sum(n_trips, na.rm = TRUE),
+        
+        Viatges_Refugis = sum(n_trips[distance == "0.5-2" & activity_destination == "infrequent_activity"], na.rm = TRUE),
+        
+        # Evitació horària: Viatges fets a les hores crítiques de sol (12h a 16h)
+        Viatges_Hores_Critiques = sum(n_trips[hour %in% 12:15], na.rm = TRUE),
+        
+        # Vulnerabilitat Biològica: Gent gran (>65 anys)
+        Viatges_Gent_Gran = sum(n_trips[age == "65-100"], na.rm = TRUE),
+        
+        # Vulnerabilitat Socioeconòmica: Població amb rendes baixes (<10k €)
+        Viatges_Renda_Baixa = sum(n_trips[income == "<10"], na.rm = TRUE)
+      ) %>% 
+      collect() 
+    
+    llista_o1[[i]] <- resum_diari
+    cat("OK\n")
+    
+  }, error = function(e) {
+    cat("ERROR. Missatge: ", conditionMessage(e), "\n", sep = "")
+  })
+}
+
+df_cas1 <- bind_rows(llista_o1)
+
+saveRDS(df_cas1, "df_cas1.rds")
+
+cat("\n--- DADES PRIMERA ONADA ---\n")
+print(df_cas1)
+```
+
+
+```{r, eval=FALSE}
+dates_cas     <- seq(as.Date("2022-07-02"), as.Date("2022-07-05"), by = "day")
+dates_control1 <- seq(as.Date("2023-07-02"), as.Date("2023-07-05"), by = "day")
+dates_control2 <- seq(as.Date("2024-07-02"), as.Date("2024-07-05"), by = "day")
+
+taula_dates <- bind_rows(
+  data.frame(FECHA_PROCESAR = dates_cas,      TIPUS = "Onada 1 (Cas)"),
+  data.frame(FECHA_PROCESAR = dates_control1, TIPUS = "Control 1 (2023)"),
+  data.frame(FECHA_PROCESAR = dates_control2, TIPUS = "Control 2 (2024)")
+)
+
+carpeta_dades <- "Dades Ministeri V2"
+dir.create(carpeta_dades, showWarnings = FALSE)
+spod_set_data_dir(carpeta_dades)
+
+llista_o2 <- list()
+
+
+for(i in 1:nrow(taula_dates)) {
+  
+  data_actual <- taula_dates$FECHA_PROCESAR[i]
+  tipus_actual <- taula_dates$TIPUS[i]
+  data_text   <- as.character(data_actual)
+  
+  cat("Sol·licitant [", tipus_actual, "] dia: ", data_text, " ... ", sep = "")
+  
+  tryCatch({
+    matriu_dia <- spod_get(type = "od", zones = "dist", dates = data_text)
+    
+    mobilitat_bcn_dia <- matriu_dia %>% 
+      filter(substr(id_origin, 1, 5) == "08019" | substr(id_destination, 1, 5) == "08019")
+    
+    resum_diari <- mobilitat_bcn_dia %>%
+      summarise(
+        FECHA = data_actual,
+        TIPUS = tipus_actual,
+        
+        Viatges_Totals = sum(n_trips, na.rm = TRUE),
+        
+        Viatges_Refugis = sum(n_trips[distance == "0.5-2" & activity_destination == "infrequent_activity"], na.rm = TRUE),
+        
+        Viatges_Hores_Critiques = sum(n_trips[hour %in% 12:15], na.rm = TRUE),
+        
+        Viatges_Gent_Gran = sum(n_trips[age == "65-100"], na.rm = TRUE),
+        
+        Viatges_Renda_Baixa = sum(n_trips[income == "<10"], na.rm = TRUE)
+      ) %>% 
+      collect() 
+    
+    llista_o2[[i]] <- resum_diari
+    cat("OK\n")
+    
+  }, error = function(e) {
+    cat("ERROR. Missatge: ", conditionMessage(e), "\n", sep = "")
+  })
+}
+
+df_cas2 <- bind_rows(llista_o2)
+
+saveRDS(df_cas2, "df_cas2.rds")
+
+cat("\n--- DADES SEGONA ONADA ---\n")
+print(df_cas2)
+```
+
+```{r, eval=FALSE}
+dates_cas     <- seq(as.Date("2022-07-12"), as.Date("2022-07-16"), by = "day")
+dates_control1 <- seq(as.Date("2023-07-12"), as.Date("2023-07-16"), by = "day")
+dates_control2 <- seq(as.Date("2024-07-12"), as.Date("2024-07-16"), by = "day")
+
+taula_dates <- bind_rows(
+  data.frame(FECHA_PROCESAR = dates_cas,      TIPUS = "Onada 1 (Cas)"),
+  data.frame(FECHA_PROCESAR = dates_control1, TIPUS = "Control 1 (2023)"),
+  data.frame(FECHA_PROCESAR = dates_control2, TIPUS = "Control 2 (2024)")
+)
+
+carpeta_dades <- "Dades Ministeri V2"
+dir.create(carpeta_dades, showWarnings = FALSE)
+spod_set_data_dir(carpeta_dades)
+
+llista_o3 <- list()
+
+
+for(i in 1:nrow(taula_dates)) {
+  
+  data_actual <- taula_dates$FECHA_PROCESAR[i]
+  tipus_actual <- taula_dates$TIPUS[i]
+  data_text   <- as.character(data_actual)
+  
+  cat("Sol·licitant [", tipus_actual, "] dia: ", data_text, " ... ", sep = "")
+  
+  tryCatch({
+    matriu_dia <- spod_get(type = "od", zones = "dist", dates = data_text)
+    
+    mobilitat_bcn_dia <- matriu_dia %>% 
+      filter(substr(id_origin, 1, 5) == "08019" | substr(id_destination, 1, 5) == "08019")
+    
+    resum_diari <- mobilitat_bcn_dia %>%
+      summarise(
+        FECHA = data_actual,
+        TIPUS = tipus_actual,
+        
+        Viatges_Totals = sum(n_trips, na.rm = TRUE),
+        
+        Viatges_Refugis = sum(n_trips[distance == "0.5-2" & activity_destination == "infrequent_activity"], na.rm = TRUE),
+        
+        Viatges_Hores_Critiques = sum(n_trips[hour %in% 12:15], na.rm = TRUE),
+        
+        Viatges_Gent_Gran = sum(n_trips[age == "65-100"], na.rm = TRUE),
+        
+        Viatges_Renda_Baixa = sum(n_trips[income == "<10"], na.rm = TRUE)
+      ) %>% 
+      collect() 
+    
+    llista_o3[[i]] <- resum_diari
+    cat("OK\n")
+    
+  }, error = function(e) {
+    cat("ERROR. Missatge: ", conditionMessage(e), "\n", sep = "")
+  })
+}
+
+df_cas3 <- bind_rows(llista_o3)
+
+saveRDS(df_cas3, "df_cas3.rds")
+
+cat("\n--- DADES TERCERA ONADA ---\n")
+print(df_cas3)
+```
+
+```{r, eval=FALSE}
+dates_cas     <- seq(as.Date("2023-06-24"), as.Date("2023-06-26"), by = "day")
+dates_control1 <- seq(as.Date("2022-06-24"), as.Date("2022-06-26"), by = "day")
+dates_control2 <- seq(as.Date("2024-06-24"), as.Date("2024-06-26"), by = "day")
+
+taula_dates <- bind_rows(
+  data.frame(FECHA_PROCESAR = dates_cas,      TIPUS = "Onada 1 (Cas)"),
+  data.frame(FECHA_PROCESAR = dates_control1, TIPUS = "Control 1 (2022)"),
+  data.frame(FECHA_PROCESAR = dates_control2, TIPUS = "Control 2 (2024)")
+)
+
+carpeta_dades <- "Dades Ministeri V2"
+dir.create(carpeta_dades, showWarnings = FALSE)
+spod_set_data_dir(carpeta_dades)
+
+llista_o4 <- list()
+
+
+for(i in 1:nrow(taula_dates)) {
+  
+  data_actual <- taula_dates$FECHA_PROCESAR[i]
+  tipus_actual <- taula_dates$TIPUS[i]
+  data_text   <- as.character(data_actual)
+  
+  cat("Sol·licitant [", tipus_actual, "] dia: ", data_text, " ... ", sep = "")
+  
+  tryCatch({
+    matriu_dia <- spod_get(type = "od", zones = "dist", dates = data_text)
+    
+    mobilitat_bcn_dia <- matriu_dia %>% 
+      filter(substr(id_origin, 1, 5) == "08019" | substr(id_destination, 1, 5) == "08019")
+    
+    resum_diari <- mobilitat_bcn_dia %>%
+      summarise(
+        FECHA = data_actual,
+        TIPUS = tipus_actual,
+        
+        Viatges_Totals = sum(n_trips, na.rm = TRUE),
+        
+        Viatges_Refugis = sum(n_trips[distance == "0.5-2" & activity_destination == "infrequent_activity"], na.rm = TRUE),
+        
+        Viatges_Hores_Critiques = sum(n_trips[hour %in% 12:15], na.rm = TRUE),
+        
+        Viatges_Gent_Gran = sum(n_trips[age == "65-100"], na.rm = TRUE),
+        
+        Viatges_Renda_Baixa = sum(n_trips[income == "<10"], na.rm = TRUE)
+      ) %>% 
+      collect() 
+    
+    llista_o4[[i]] <- resum_diari
+    cat("OK\n")
+    
+  }, error = function(e) {
+    cat("ERROR. Missatge: ", conditionMessage(e), "\n", sep = "")
+  })
+}
+
+df_cas4<- bind_rows(llista_o4)
+
+saveRDS(df_cas4, "df_cas4.rds")
+
+cat("\n--- DADES QUARTA ONADA ---\n")
+print(df_cas4)
+```
+
+
+```{r, eval=FALSE}
+dates_cas     <- seq(as.Date("2023-08-15"), as.Date("2023-08-25"), by = "day")
+dates_control1 <- seq(as.Date("2022-08-15"), as.Date("2022-08-25"), by = "day")
+dates_control2 <- seq(as.Date("2024-08-15"), as.Date("2024-08-25"), by = "day")
+
+taula_dates <- bind_rows(
+  data.frame(FECHA_PROCESAR = dates_cas,      TIPUS = "Onada 1 (Cas)"),
+  data.frame(FECHA_PROCESAR = dates_control1, TIPUS = "Control 1 (2022)"),
+  data.frame(FECHA_PROCESAR = dates_control2, TIPUS = "Control 2 (2024)")
+)
+
+carpeta_dades <- "Dades Ministeri V2"
+dir.create(carpeta_dades, showWarnings = FALSE)
+spod_set_data_dir(carpeta_dades)
+
+llista_o5 <- list()
+
+
+for(i in 1:nrow(taula_dates)) {
+  
+  data_actual <- taula_dates$FECHA_PROCESAR[i]
+  tipus_actual <- taula_dates$TIPUS[i]
+  data_text   <- as.character(data_actual)
+  
+  cat("Sol·licitant [", tipus_actual, "] dia: ", data_text, " ... ", sep = "")
+  
+  tryCatch({
+    matriu_dia <- spod_get(type = "od", zones = "dist", dates = data_text)
+    
+    mobilitat_bcn_dia <- matriu_dia %>% 
+      filter(substr(id_origin, 1, 5) == "08019" | substr(id_destination, 1, 5) == "08019")
+    
+    resum_diari <- mobilitat_bcn_dia %>%
+      summarise(
+        FECHA = data_actual,
+        TIPUS = tipus_actual,
+        
+        Viatges_Totals = sum(n_trips, na.rm = TRUE),
+        
+        Viatges_Refugis = sum(n_trips[distance == "0.5-2" & activity_destination == "infrequent_activity"], na.rm = TRUE),
+        
+        Viatges_Hores_Critiques = sum(n_trips[hour %in% 12:15], na.rm = TRUE),
+        
+        Viatges_Gent_Gran = sum(n_trips[age == "65-100"], na.rm = TRUE),
+        
+        Viatges_Renda_Baixa = sum(n_trips[income == "<10"], na.rm = TRUE)
+      ) %>% 
+      collect() 
+    
+    llista_o5[[i]] <- resum_diari
+    cat("OK\n")
+    
+  }, error = function(e) {
+    cat("ERROR. Missatge: ", conditionMessage(e), "\n", sep = "")
+  })
+}
+
+df_cas5<- bind_rows(llista_o5)
+
+saveRDS(df_cas5, "df_cas5.rds")
+
+cat("\n--- DADES QUINTA ONADA ---\n")
+print(df_cas5)
+```
+
+	
+
+```{r, eval=FALSE}
+dates_cas     <- seq(as.Date("2024-07-27"), as.Date("2024-07-30"), by = "day")
+dates_control1 <- seq(as.Date("2022-07-27"), as.Date("2022-07-30"), by = "day")
+dates_control2 <- seq(as.Date("2023-07-27"), as.Date("2023-07-30"), by = "day")
+
+taula_dates <- bind_rows(
+  data.frame(FECHA_PROCESAR = dates_cas,      TIPUS = "Onada 1 (Cas)"),
+  data.frame(FECHA_PROCESAR = dates_control1, TIPUS = "Control 1 (2022)"),
+  data.frame(FECHA_PROCESAR = dates_control2, TIPUS = "Control 2 (2023)")
+)
+
+carpeta_dades <- "Dades Ministeri V2"
+dir.create(carpeta_dades, showWarnings = FALSE)
+spod_set_data_dir(carpeta_dades)
+
+llista_o6 <- list()
+
+
+for(i in 1:nrow(taula_dates)) {
+  
+  data_actual <- taula_dates$FECHA_PROCESAR[i]
+  tipus_actual <- taula_dates$TIPUS[i]
+  data_text   <- as.character(data_actual)
+  
+  cat("Sol·licitant [", tipus_actual, "] dia: ", data_text, " ... ", sep = "")
+  
+  tryCatch({
+    matriu_dia <- spod_get(type = "od", zones = "dist", dates = data_text)
+    
+    mobilitat_bcn_dia <- matriu_dia %>% 
+      filter(substr(id_origin, 1, 5) == "08019" | substr(id_destination, 1, 5) == "08019")
+    
+    resum_diari <- mobilitat_bcn_dia %>%
+      summarise(
+        FECHA = data_actual,
+        TIPUS = tipus_actual,
+        
+        Viatges_Totals = sum(n_trips, na.rm = TRUE),
+        
+        Viatges_Refugis = sum(n_trips[distance == "0.5-2" & activity_destination == "infrequent_activity"], na.rm = TRUE),
+        
+        Viatges_Hores_Critiques = sum(n_trips[hour %in% 12:15], na.rm = TRUE),
+        
+        Viatges_Gent_Gran = sum(n_trips[age == "65-100"], na.rm = TRUE),
+        
+        Viatges_Renda_Baixa = sum(n_trips[income == "<10"], na.rm = TRUE)
+      ) %>% 
+      collect() 
+    
+    llista_o6[[i]] <- resum_diari
+    cat("OK\n")
+    
+  }, error = function(e) {
+    cat("ERROR. Missatge: ", conditionMessage(e), "\n", sep = "")
+  })
+}
+
+df_cas6<- bind_rows(llista_o6)
+
+saveRDS(df_cas6, "df_cas6.rds")
+
+cat("\n--- DADES SEXTA ONADA ---\n")
+print(df_cas6)
+```
+
+
+Unificació de la informació
+```{r}
+dfcomplet_cas1 <- readRDS("df_cas1.rds") %>%
+  left_join(df_bcn %>% select(FECHA, TMID, TMIN, TMAX, onada_calor), by = "FECHA")
+
+dfcomplet_cas2 <- readRDS("df_cas2.rds") %>%
+  left_join(df_bcn %>% select(FECHA, TMID, TMIN, TMAX, onada_calor), by = "FECHA")
+
+dfcomplet_cas3 <- readRDS("df_cas3.rds") %>%
+  left_join(df_bcn %>% select(FECHA, TMID, TMIN, TMAX, onada_calor), by = "FECHA")
+
+
+dfcomplet_cas4 <- readRDS("df_cas4.rds") %>%
+  left_join(df_bcn %>% select(FECHA, TMID, TMIN, TMAX, onada_calor), by = "FECHA")
+
+
+dfcomplet_cas5 <- readRDS("df_cas5.rds") %>%
+  left_join(df_bcn %>% select(FECHA, TMID, TMIN, TMAX, onada_calor), by = "FECHA")
+
+
+dfcomplet_cas6 <- readRDS("df_cas6.rds") %>%
+  left_join(df_bcn %>% select(FECHA, TMID, TMIN, TMAX, onada_calor), by = "FECHA")
+```
+
+```{r}
+df_final <- bind_rows(
+  dfcomplet_cas1 %>% mutate(EPISODI = "Onada 1 (Juny 2022)"),
+  dfcomplet_cas2 %>% mutate(EPISODI = "Onada 2 (Juliol 2022)"),
+  dfcomplet_cas3 %>% mutate(EPISODI = "Onada 3 (Juliol 2022)"),
+  dfcomplet_cas4 %>% mutate(EPISODI = "Onada 4 (Juny 2023)"),
+  dfcomplet_cas5 %>% mutate(EPISODI = "Onada 5 (Agost 2023)"),
+  dfcomplet_cas6 %>% mutate(EPISODI = "Onada 6 (Juliol 2024)")
+) %>%
+  mutate(
+    # Creem la columna Grup de forma robusta mirant el text de TIPUS
+    Grup = ifelse(str_detect(TIPUS, "Control"), "Control (Normal)", "Cas (Calor)"),
+    Grup = as.factor(Grup),
+    Dia_Mes = format(FECHA, "%m-%d")
+  )
+
+saveRDS(df_final, "df_final.rds")
+```
+

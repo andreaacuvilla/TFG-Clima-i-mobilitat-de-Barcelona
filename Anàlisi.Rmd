@@ -1,0 +1,175 @@
+---
+title: "Anàlisi"
+author: "Andrea Lia Acuña Villagaray (1639232)"
+date: "2026-02-20"
+output:
+  word_document: default
+  html_document: default
+  pdf_document: default
+---
+```{r setup, include=FALSE, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(spanishoddata); library(tidyverse); library(lubridate); library(zoo); library(dplyr)
+```
+
+```{r}
+df_final <- readRDS("df_final.rds")
+
+glimpse(df_final)
+```
+
+Anàlisi descriptiva
+
+```{r}
+taula_resum <- df_final %>%
+  group_by(onada_calor) %>%
+  summarise(
+    Dies_Totals = n(),
+    TMAX_Mitjana = mean(TMAX, na.rm = TRUE),
+    Mobilitat_Global_Mitjana = mean(Viatges_Totals, na.rm = TRUE),
+    Refugis_Proximitat_Mitjana = mean(Viatges_Refugis, na.rm = TRUE),
+    Hores_Critiques_Mitjana = mean(Viatges_Hores_Critiques, na.rm = TRUE),
+    Mobilitat_Gent_Gran_Mitjana = mean(Viatges_Gent_Gran, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(taula_resum, digits = 1, caption = "Taula Descriptiva: Comparativa de mitjanes de mobilitat segons l'estat climàtic a Barcelona.")
+```
+
+Visualització de la Vulnerabilita climàtica
+
+```{r}
+ggplot(df_final, aes(x = onada_calor, y = Viatges_Hores_Critiques, fill = onada_calor)) +
+  geom_boxplot(alpha = 0.7, outlier.color = "red") +
+  geom_jitter(width = 0.1, alpha = 0.5, color = "black") +
+  facet_wrap(~EPISODI, scales = "free_y") +
+  scale_fill_manual(values = c("orange2", "lightblue")) +
+  labs(
+    title = "Mobilitat a Barcelona en Hores Crítiques (12h-16h) per Episodi",
+    subtitle = "Comparativa longitudinal: Dies d'Onada de Calor vs. Dies de Control",
+    x = "Estat del Dia",
+    y = "Volum de Viatges Horaris",
+    fill = "Grup"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom", axis.text.x = element_blank())
+#ggsave("mobilitat_barcelona.png", width = 10, height = 7, dpi = 300)
+```
+
+Contrasts d'hipòtesis
+```{r}
+df_controls_agrupats <- df_final %>%
+  filter(Grup == "Control (Normal)") %>%
+  group_by(EPISODI, Dia_Mes) %>% # Usant EPISODI com a identificador únic de l'esdeveniment
+  summarise(
+    across(c(Viatges_Totals, Viatges_Refugis, Viatges_Hores_Critiques), \(x) mean(x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+df_casos_nets <- df_final %>%
+  filter(Grup == "Cas (Calor)") %>%
+  arrange(EPISODI, Dia_Mes)
+
+
+df_aparellat_final <- df_casos_nets %>%
+  inner_join(df_controls_agrupats, by = c("EPISODI", "Dia_Mes"), suffix = c("_CAS", "_CTRL"))
+
+
+test_hores <- t.test(
+  df_aparellat_final$Viatges_Hores_Critiques_CAS, 
+  df_aparellat_final$Viatges_Hores_Critiques_CTRL, 
+  paired = TRUE
+)
+print(test_hores)
+
+test_refugis <- t.test(
+  df_aparellat_final$Viatges_Refugis_CAS, 
+  df_aparellat_final$Viatges_Refugis_CTRL, 
+  paired = TRUE
+)
+print(test_refugis)
+```
+
+Mida de l'efecte (d De COHEN) per a mostres aparelledades
+```{r}
+dif_hores <- df_aparellat_final$Viatges_Hores_Critiques_CAS - df_aparellat_final$Viatges_Hores_Critiques_CTRL
+cohen_hores <- mean(dif_hores, na.rm = TRUE) / sd(dif_hores, na.rm = TRUE)
+
+dif_refugis <- df_aparellat_final$Viatges_Refugis_CAS - df_aparellat_final$Viatges_Refugis_CTRL
+cohen_refugis <- mean(dif_refugis, na.rm = TRUE) / sd(dif_refugis, na.rm = TRUE)
+
+cat("d de Cohen (Mobilitat Hores Crítiques):", round(cohen_hores, 3), "\n")
+cat("d de Cohen (Mobilitat cap a Refugis):  ", round(cohen_refugis, 3), "\n\n")
+cat("Nota d'interpretació: |d| > 0.2 (Petit), |d| > 0.5 (Mitjà), |d| > 0.8 (Gran)\n")
+```
+
+Coeficients de correlació de Spearman contínua
+```{r}
+cor_totals <- cor.test(df_final$TMAX, df_final$Viatges_Totals, method = "spearman", exact = FALSE)
+cat("Correlació TMAX vs. Viatges Totals: r =", round(cor_totals$estimate, 3), 
+    "| p-value =", cor_totals$p.value, "\n")
+
+cor_refugis <- cor.test(df_final$TMAX, df_final$Viatges_Refugis, method = "spearman", exact = FALSE)
+cat("Correlació TMAX vs. Viatges Refugis: r =", round(cor_refugis$estimate, 3), 
+    "| p-value =", cor_refugis$p.value, "\n")
+```
+
+Model de regressió lineal multivariant
+```{r}
+model <- lm(Viatges_Totals ~ TMAX + Grup, data = df_final)
+summary(model)
+```
+
+Gràfic homocedasticitat
+```{r}
+plot(model, which = 1, col="darkblue", pch = 16)
+```
+
+Gràfic de normalitat
+```{r}
+plot(model, which = 2, col="darkred", pch = 16)
+```
+
+Test Shapiro-Wilk
+```{r}
+residuals_model <- residuals(model)
+if(length(residuals_model) <= 5000) {
+  print(shapiro.test(residuals_model))
+}
+```
+Model per a la població vulnerable (gent gran)
+```{r}
+model_gent_gran <- lm(Viatges_Gent_Gran ~ TMAX + Grup, data = df_final)
+summary(model_gent_gran)
+
+df_final <- df_final %>%
+  mutate(Pct_Gent_Gran = (Viatges_Gent_Gran / Viatges_Totals) * 100)
+
+cat("\n--- COMPARATIVA DEL PERCENTATGE DE VIATGES DE GENT GRAN ---\n")
+df_final %>%
+  group_by(Grup) %>%
+  summarise(
+    Mitjana_Percentatge_Gent_Gran = mean(Pct_Gent_Gran, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
